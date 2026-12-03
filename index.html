@@ -126,8 +126,8 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
   </div>
   <div id="go"><span>Click to play</span></div>
   <div id="keys">
-    <span><b>WASD</b>move</span><span><b>Shift</b>sprint</span><span><b>Space</b>jump / climb</span><span><b>Mouse</b>look</span>
-    <span><b>Hold LMB</b>web swing</span><span><b>RMB</b>zip to ledge</span><span><b>F</b>car / bus / train</span><span><b>M</b>find a neighborhood</span>
+    <span><b>WASD</b>move</span><span><b>Shift</b>sprint</span><span><b>Space</b>jump / climb</span><span><b>Mouse / 2 fingers</b>look</span>
+    <span><b>Hold E / LMB</b>web swing</span><span><b>Q / RMB</b>zip to ledge</span><span><b>F</b>car / bus / train</span><span><b>M</b>find a neighborhood</span>
   </div>
   <div id="status">Loading Downtown Brooklyn…</div>
 </div>
@@ -483,28 +483,37 @@ function raycast(ox, oy, oz, dx, dy, dz, maxT, ground) {
 
 /* ───────── input ───────── */
 const keys = Object.create(null), pressed = Object.create(null);
-const mouse = { l: false, r: false, lHit: false, rHit: false, dx: 0, dy: 0, locked: false, moved: 0 };
+const mouse = { l: false, r: false, lHit: false, rHit: false, dx: 0, dy: 0, locked: false, moved: 0, btnL: false };
 const typing = () => document.activeElement && document.activeElement.tagName === 'INPUT';
 addEventListener('keydown', e => {
   if (typing()) return;
   if (!e.repeat) pressed[e.code] = true;
   keys[e.code] = true;
   if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
+  // keyboard webs: hold E to swing (like holding the left button), tap Q to zip (like a right click)
+  if (!e.repeat && G.playing && !G.menu) { if (e.code === 'KeyE') { mouse.l = true; mouse.lHit = true; } else if (e.code === 'KeyQ') mouse.rHit = true; }
 });
-addEventListener('keyup', e => { keys[e.code] = false; });
-addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.l = mouse.r = false; });
+addEventListener('keyup', e => { keys[e.code] = false; if (e.code === 'KeyE') mouse.l = mouse.btnL; });
+// two-finger touchpad swipe (or a scroll wheel) turns the camera
+addEventListener('wheel', e => {
+  if (!G.playing || G.menu) return;
+  e.preventDefault(); if (e.ctrlKey) return;          // pinch arrives as ctrl+wheel: ignore it, and keep the page from zooming
+  const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+  mouse.dx += e.deltaX * k; mouse.dy += e.deltaY * k;
+}, { passive: false });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouse.l = mouse.r = mouse.btnL = false; });
 canvas.addEventListener('mousedown', e => {
   if (!G.playing) return;
   if (!mouse.locked && canvas.requestPointerLock) { try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (err) { /* ignore */ } }
-  if (e.button === 0) { mouse.l = true; mouse.lHit = true; }
+  if (e.button === 0) { mouse.l = mouse.btnL = true; mouse.lHit = true; }
   if (e.button === 2) { mouse.r = true; mouse.rHit = true; }
 });
-addEventListener('mouseup', e => { if (e.button === 0) mouse.l = false; if (e.button === 2) mouse.r = false; });
+addEventListener('mouseup', e => { if (e.button === 0) { mouse.btnL = false; mouse.l = !!keys.KeyE; } if (e.button === 2) mouse.r = false; });
 addEventListener('mousemove', e => {
   if (mouse.locked || ((mouse.l || mouse.r) && G.playing)) { mouse.dx += e.movementX || 0; mouse.dy += e.movementY || 0; }
 });
 addEventListener('contextmenu', e => e.preventDefault());
-document.addEventListener('pointerlockchange', () => { mouse.locked = document.pointerLockElement === canvas; if (!mouse.locked) { mouse.l = mouse.r = false; } });
+document.addEventListener('pointerlockchange', () => { mouse.locked = document.pointerLockElement === canvas; if (!mouse.locked) { mouse.btnL = mouse.r = false; mouse.l = !!keys.KeyE; } });
 
 /* shared game state */
 const G = { playing: false, time: 0, menu: false, net: 'unknown', spawned: false };
