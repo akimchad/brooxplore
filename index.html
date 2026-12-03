@@ -37,6 +37,8 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
 #north{position:absolute;right:22px;bottom:22px;width:176px;height:176px;pointer-events:none}
 #north span{position:absolute;left:50%;top:50%;width:16px;height:16px;margin:-8px;border-radius:50%;background:#0c0c0d;
   font-size:10px;font-weight:700;line-height:16px;text-align:center}
+#gattr{position:absolute;left:50%;transform:translateX(-50%);bottom:4px;max-width:46%;text-align:center;font-size:10px;color:rgba(255,255,255,.8);text-shadow:0 1px 2px #000;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gattr:empty{display:none}
 #osm{position:absolute;right:22px;bottom:4px;width:176px;text-align:center;font-size:9px;color:rgba(255,255,255,.55);text-shadow:0 1px 2px #000}
 
 #prompt{position:absolute;left:50%;bottom:92px;transform:translateX(-50%);display:none;align-items:center;gap:9px;
@@ -114,6 +116,7 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
   <div id="mapwrap"><canvas id="mini" width="352" height="352"></canvas></div>
   <div id="north"><span>N</span></div>
   <div id="osm">© OpenStreetMap contributors</div>
+  <div id="gattr"></div>
 </div>
 
 <div id="title">
@@ -143,7 +146,7 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
   </div>
 </div>
 
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/","3d-tiles-renderer":"https://cdn.jsdelivr.net/npm/3d-tiles-renderer@0.5.4/build/index.js","3d-tiles-renderer/plugins":"https://cdn.jsdelivr.net/npm/3d-tiles-renderer@0.5.4/build/index.plugins.js"}}</script>
 <script type="module">
 import * as THREE from 'three';
 
@@ -2862,6 +2865,116 @@ function updateBusStops(dt) {          // every so often: pull buses over at rea
 }
 
 /* ════════════════════════════════════════════════════════════════════
+   Google Photorealistic 3D Tiles: the scanned, real-life city
+   ════════════════════════════════════════════════════════════════════
+   Paste a Google Maps Platform API key between the quotes to turn it on.
+   The key needs the "Map Tiles API" enabled and should be restricted to
+   this site's address. Leave it empty to use the free OpenStreetMap city. */
+const GOOGLE_MAPS_KEY = '';
+
+// What you see comes from Google; what you collide with, drive on and swing from
+// is still the OpenStreetMap world underneath, so both have to line up.
+const GG = { tiles: null, ready: false, failed: false, ax: 0, az: 0, lat: 0, lon: 0, h: -22, hGoal: -22, groundClock: 0, attrClock: 0, applied: null, models: 0 };
+const _gm = new THREE.Matrix4(), _gr = new THREE.Matrix4(), _gt = new THREE.Matrix4(), _gp = new THREE.Vector3();
+const _gray = new THREE.Raycaster(), _gro = new THREE.Vector3(), _grd = new THREE.Vector3(0, -1, 0);
+
+// WGS84 latitude/longitude/height to earth-centred coordinates, metres
+function ecef(latD, lonD, h, out) {
+  const a = 6378137, e2 = 6.69437999014e-3, f = latD * Math.PI / 180, l = lonD * Math.PI / 180, s = Math.sin(f), N = a / Math.sqrt(1 - e2 * s * s);
+  return out.set((N + h) * Math.cos(f) * Math.cos(l), (N + h) * Math.cos(f) * Math.sin(l), (N * (1 - e2) + h) * s);
+}
+// Matrix taking earth-centred coordinates to game coordinates (x east, y up, z south),
+// with the point (lat, lon, h) landing on the game position (wx, 0, wz).
+function googleFrame(out, latD, lonD, h, wx, wz) {
+  const f = latD * Math.PI / 180, l = lonD * Math.PI / 180, sf = Math.sin(f), cf = Math.cos(f), sl = Math.sin(l), cl = Math.cos(l);
+  // rows: east, up, south
+  _gr.set(-sl, cl, 0, 0,
+          cf * cl, cf * sl, sf, 0,
+          sf * cl, sf * sl, -cf, 0,
+          0, 0, 0, 1);
+  ecef(latD, lonD, h, _gp); _gt.makeTranslation(-_gp.x, -_gp.y, -_gp.z);
+  return out.makeTranslation(wx, 0, wz).multiply(_gr).multiply(_gt);
+}
+function placeGoogle() {
+  const g = GG.tiles.group; googleFrame(g.matrix, GG.lat, GG.lon, GG.h, GG.ax, GG.az);
+  g.matrixWorldNeedsUpdate = true; g.updateMatrixWorld(true);
+}
+function anchorGoogle(x, z) { GG.ax = x; GG.az = z; GG.lat = z2lat(z); GG.lon = x2lon(x); GG.groundClock = 0; placeGoogle(); }
+
+async function initGoogle() {
+  let key = GOOGLE_MAPS_KEY; try { key = key || localStorage.getItem('brooxplore.googleKey') || ''; } catch (e) { /* storage blocked */ }   // the stored key only applies to this one browser
+  if (!key) return;
+  try {
+    const [{ TilesRenderer }, P, { DRACOLoader }] = await Promise.all([import('3d-tiles-renderer'), import('3d-tiles-renderer/plugins'), import('three/addons/loaders/DRACOLoader.js')]);
+    const tiles = new TilesRenderer();
+    tiles.registerPlugin(new P.GoogleCloudAuthPlugin({ apiToken: key, autoRefreshToken: true }));
+    tiles.registerPlugin(new P.GLTFExtensionsPlugin({ dracoLoader: new DRACOLoader().setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/') }));
+    tiles.registerPlugin(new P.TileCompressionPlugin());
+    tiles.registerPlugin(new P.UnloadTilesPlugin());
+    tiles.registerPlugin(new P.TilesFadePlugin());
+    tiles.group.matrixAutoUpdate = false;
+    tiles.setCamera(camera); tiles.setResolutionFromRenderer(camera, renderer);
+    tiles.addEventListener('load-model', e => {
+      // the photos already contain their own light and shadow: show them as shot
+      e.scene.traverse(o => { if (o.material) { for (const m of [].concat(o.material)) { m.toneMapped = false; m.fog = true; } } if (o.isMesh) o.receiveShadow = o.castShadow = false; });
+      GG.models++;
+    });
+    tiles.addEventListener('load-error', e => {
+      const msg = String((e && (e.error && e.error.message || e.error)) || '');
+      console.warn('Google 3D tiles:', msg, e && e.url ? e.url.replace(/key=[^&]+/, 'key=…') : '');
+      if (!GG.ready && !GG.failed && (!e.tile || /40[0-3]|denied|key|forbidden/i.test(msg))) failGoogle(/40[13]|denied|key|forbidden/i.test(msg) ? 'Google refused the API key' : 'Google’s 3D city didn’t load');
+    });
+    GG.tiles = tiles; anchorGoogle(player.pos.x, player.pos.z); scene.add(tiles.group);
+  } catch (e) { console.warn('Google 3D tiles unavailable', e); failGoogle('Google’s 3D city couldn’t start'); }
+}
+function failGoogle(why) {
+  GG.failed = true; GG.ready = false;
+  if (GG.tiles) { scene.remove(GG.tiles.group); try { GG.tiles.dispose(); } catch (e) { /* already gone */ } GG.tiles = null; }
+  if (typeof toast === 'function') toast(why + ', so you’re seeing the free OpenStreetMap city instead.', 8);
+  showOwnCity(true);
+}
+// our own buildings, roads and trees are hidden behind Google's; tunnels and stations stay ours
+function showOwnCity(on) {
+  for (const t of W.tiles.values()) if (t.group) for (const o of t.group.children) o.visible = on || o.material === MAT.tunnel;
+  GG.applied = on;
+}
+function googleGround() {
+  // find the real ground under the nearest street and slide Google's city up or down so it sits at y = 0
+  const nr = nearestRoad(player.pos.x, player.pos.z, 60, w => w.drive); if (!nr) return;
+  const w = nr.way, hits = [];
+  for (const o of [-6, 0, 6]) {
+    const i = Math.min(nr.i, w.pts.length - 2), a = w.pts[i], b = w.pts[i + 1], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    _gro.set(nr.x + (b[0] - a[0]) / l * o, 300, nr.z + (b[1] - a[1]) / l * o);
+    _gray.set(_gro, _grd); _gray.far = 700;
+    const hit = _gray.intersectObject(GG.tiles.group, true)[0]; if (hit) hits.push(hit.point.y);
+  }
+  if (!hits.length) return;
+  const y = Math.min(...hits);                          // the lowest sample is road, not a car or a tree
+  if (Math.abs(y) > 0.15) { GG.hGoal = GG.h + y; GG.h = GG.hGoal; placeGoogle(); }
+}
+function updateGoogle(dt) {
+  const t = GG.tiles; if (!t) return;
+  const under = camera.position.y < -1;
+  t.group.visible = !under;
+  if (Math.hypot(player.pos.x - GG.ax, player.pos.z - GG.az) > 250) anchorGoogle(player.pos.x, player.pos.z);   // keep the earth's curve from creeping in
+  if (!under) { t.setResolutionFromRenderer(camera, renderer); camera.updateMatrixWorld(); t.update(); }
+  if (!GG.ready && GG.models > 6) {
+    GG.ready = true; showOwnCity(false);
+    scene.fog.near = 500; scene.fog.far = 2600; camera.far = 9000; camera.updateProjectionMatrix();
+  }
+  if (GG.ready) {
+    if (GG.applied !== false || (G.time % 1) < dt) showOwnCity(false);      // newly loaded blocks get hidden too
+    GG.groundClock -= dt; if (GG.groundClock <= 0 && !under) { GG.groundClock = player.frozen ? 0.3 : 1.2; googleGround(); }
+    GG.attrClock -= dt;
+    if (GG.attrClock <= 0) {
+      GG.attrClock = 1.5; const list = []; try { t.getAttributions(list); } catch (e) { /* none yet */ }
+      const txt = list.filter(a => a && a.type !== 'image').map(a => a.value).join('; ');
+      el.gattr.textContent = 'Google' + (txt ? ' · ' + txt : '');
+    }
+  }
+}
+
+/* ════════════════════════════════════════════════════════════════════
    Neighborhoods, labels, HUD, minimap, menu, main loop
    ════════════════════════════════════════════════════════════════════ */
 const HOODS = [['Downtown Brooklyn', 40.6930, -73.9866], ['Brooklyn Heights', 40.6960, -73.9950], ['DUMBO', 40.7033, -73.9881], ['Vinegar Hill', 40.7037, -73.9823], ['Fort Greene', 40.6890, -73.9742], ['Clinton Hill', 40.6896, -73.9660],
@@ -2945,12 +3058,12 @@ function buildSkyline() {
   mk(11, 46, 520, 1.25, 40.7105, -74.0100); mk(29, 70, 900, 1.0, 40.7540, -73.9840);
 }
 function updateSkyline() {
-  const c = camera.position, show = c.y > -1;
+  const c = camera.position, show = c.y > -1 && !GG.ready;   // Google's tiles have the real Manhattan
   for (const s of skyline) { s.m.visible = show; if (!show) continue; const dx = s.x - c.x, dz = s.z - c.z, d = Math.hypot(dx, dz); s.m.position.set(c.x, 0, c.z); s.m.rotation.y = -Math.atan2(dx, -dz); s.m.scale.set(1, clamp(5200 / Math.max(d, 1500), 0.22, 1.5), 1); s.m.visible = d > 2600; }
 }
 
 /* ───────── HUD ───────── */
-const el = { hud: $('hud'), cross: $('cross'), mode: $('mode'), street: $('street'), hood: $('hood'), near: $('near'), prompt: $('prompt'), ptext: $('ptext'), speed: $('speed'), mph: $('mph'), transit: $('transit'), bullet: $('bullet'), tline: $('tline'), tstop: $('tstop'), toast: $('toast'), net: $('net'), hint: $('hint'), north: $('north').firstElementChild, status: $('status'), title: $('title'), menu: $('menu'), here: $('here'), src: $('src') };
+const el = { gattr: $('gattr'), hud: $('hud'), cross: $('cross'), mode: $('mode'), street: $('street'), hood: $('hood'), near: $('near'), prompt: $('prompt'), ptext: $('ptext'), speed: $('speed'), mph: $('mph'), transit: $('transit'), bullet: $('bullet'), tline: $('tline'), tstop: $('tstop'), toast: $('toast'), net: $('net'), hint: $('hint'), north: $('north').firstElementChild, status: $('status'), title: $('title'), menu: $('menu'), here: $('here'), src: $('src') };
 const set = (node, txt) => { if (node._t !== txt) { node._t = txt; node.textContent = txt; } };
 let toastT = 0;
 function toast(msg, secs) { el.toast.textContent = msg; el.toast.classList.add('on'); toastT = secs || 4; }
@@ -3145,7 +3258,7 @@ function startPos() {
   return [40.6930, -73.9860, 'Downtown Brooklyn'];
 }
 function init() {
-  buildTextures(); buildMaterials(); buildPropGeos(); buildGround(); initVehicles(); initPlayer(); initLabels(); buildSkyline(); initMenu();
+  buildTextures(); buildMaterials(); buildPropGeos(); buildGround(); initVehicles(); initPlayer(); initLabels(); buildSkyline(); initMenu(); initGoogle();
   onNetChange('online');
   const s = startPos(); teleport(s[0], s[1], s[2]);
   el.title.addEventListener('mousedown', () => {
@@ -3182,24 +3295,24 @@ function frame(now, manual) {
     if (near) { settlePlayer(); el.status.textContent = G.dest + ' is ready'; if (G.playing) toast(G.dest, 2.5); }
   }
   labelClock -= dt; if (labelClock <= 0) { labelClock = 0.35; refreshLabels(); }
-  animateLabels(dt); updateSkyline();
+  animateLabels(dt); updateSkyline(); updateGoogle(dt);
   if (G.playing) { updateHUD(dt); drawMinimap(dt); }
 
   // light, fog and ground follow the action; tunnels go dark
   under = damp(under, camera.position.y < -0.8 ? 1 : 0, 5, dt);
-  scene.fog.color.copy(_fog.copy(HAZE).lerp(DARK, under)); scene.fog.near = lerp(150, 5, under); scene.fog.far = lerp(660, 190, under);
+  scene.fog.color.copy(_fog.copy(HAZE).lerp(DARK, under)); scene.fog.near = lerp(GG.ready ? 500 : 150, 5, under); scene.fog.far = lerp(GG.ready ? 2600 : 660, 190, under);
   skyMat.uniforms.dim.value = 1 - under * 0.985; skyMat.uniforms.time.value = G.time;
   sun.intensity = 3.1 * (1 - under * 0.8); hemi.intensity = 2.8 * (1 - under * 0.6);
   sky.position.copy(camera.position);
   const sx = Math.round(P.pos.x / 2) * 2, sz = Math.round(P.pos.z / 2) * 2, sy = Math.max(0, P.pos.y * 0.5);
   sun.target.position.set(sx, sy, sz); sun.position.set(sx + SUN_DIR.x * 390, sy + SUN_DIR.y * 390, sz + SUN_DIR.z * 390); sun.target.updateMatrixWorld();
-  groundMesh.position.set(Math.round(P.pos.x / 7) * 7, 0, Math.round(P.pos.z / 7) * 7);
+  groundMesh.position.set(Math.round(P.pos.x / 7) * 7, GG.ready ? -1.5 : 0, Math.round(P.pos.z / 7) * 7);   // under Google's ground, a floor only where tiles are still loading
   TEX.water.offset.x = (G.time * 0.006) % 1; TEX.water.offset.y = (G.time * 0.0025) % 1;
 
   renderer.render(scene, camera);
   for (const k in pressed) pressed[k] = false; mouse.lHit = mouse.rHit = false;
 }
-window.brooxplore = { G, W, player, cam, cars, buses, trains, parked, teleport, toast, camera, scene, renderer, keys, pressed, mouse, raycast, bldgAt, groundAt, resolveCircle, nearestRoad, findInteract, doInteract, exitVehicle, labels, focus, step(n, dt) { for (let i = 0; i < n; i++) frame(last + (dt || 1 / 60) * 1000, true); } };
+window.brooxplore = { GG, googleFrame, ecef, G, W, player, cam, cars, buses, trains, parked, teleport, toast, camera, scene, renderer, keys, pressed, mouse, raycast, bldgAt, groundAt, resolveCircle, nearestRoad, findInteract, doInteract, exitVehicle, labels, focus, step(n, dt) { for (let i = 0; i < n; i++) frame(last + (dt || 1 / 60) * 1000, true); } };
 init();
 </script>
 </body>
