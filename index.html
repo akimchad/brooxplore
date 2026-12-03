@@ -107,7 +107,7 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
   <div id="net"></div>
   <div id="transit" class="plate"><div id="bullet">Q</div><div><div id="tline"></div><div id="tstop"></div></div></div>
   <div id="toast"></div>
-  <div id="hint">Click to look around</div>
+  <div id="hint">Click or press any key to look around</div>
   <div id="prompt"><kbd>F</kbd><span id="ptext"></span></div>
   <div id="speed"><span id="mph">0</span><small>MPH</small></div>
   <div id="loc" class="plate"><div id="mode">On Foot</div><div id="street">&nbsp;</div><div id="hood"></div></div>
@@ -126,7 +126,7 @@ html,body{height:100%;overflow:hidden;background:#0b0c0d;color:#fff;
   </div>
   <div id="go"><span>Click to play</span></div>
   <div id="keys">
-    <span><b>WASD</b>move</span><span><b>Shift</b>sprint</span><span><b>Space</b>jump / climb</span><span><b>Mouse / 2 fingers</b>look</span>
+    <span><b>WASD</b>move</span><span><b>Shift</b>sprint</span><span><b>Space</b>jump / climb</span><span><b>Touchpad / mouse</b>look</span>
     <span><b>Hold E / LMB</b>web swing</span><span><b>Q / RMB</b>zip to ledge</span><span><b>F</b>car / bus / train</span><span><b>M</b>find a neighborhood</span>
   </div>
   <div id="status">Loading Downtown Brooklyn…</div>
@@ -491,6 +491,8 @@ addEventListener('keydown', e => {
   keys[e.code] = true;
   if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
   // keyboard webs: hold E to swing (like holding the left button), tap Q to zip (like a right click)
+  // any key press also captures the cursor, so it can't run off the edge of the screen while you look around
+  if (G.playing && !G.menu && !mouse.locked && !typing() && e.code !== 'Escape' && e.code !== 'KeyM') { try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (err) { /* unsupported */ } }
   if (!e.repeat && G.playing && !G.menu) { if (e.code === 'KeyE') { mouse.l = true; mouse.lHit = true; } else if (e.code === 'KeyQ') mouse.rHit = true; }
 });
 addEventListener('keyup', e => { keys[e.code] = false; if (e.code === 'KeyE') mouse.l = mouse.btnL; });
@@ -510,7 +512,8 @@ canvas.addEventListener('mousedown', e => {
 });
 addEventListener('mouseup', e => { if (e.button === 0) { mouse.btnL = false; mouse.l = !!keys.KeyE; } if (e.button === 2) mouse.r = false; });
 addEventListener('mousemove', e => {
-  if (mouse.locked || ((mouse.l || mouse.r) && G.playing)) { mouse.dx += e.movementX || 0; mouse.dy += e.movementY || 0; }
+  // one finger gliding on the touchpad (or the mouse moving) looks around, no button needed
+  if (mouse.locked || (G.playing && !G.menu)) { mouse.dx += e.movementX || 0; mouse.dy += e.movementY || 0; }
 });
 addEventListener('contextmenu', e => e.preventDefault());
 document.addEventListener('pointerlockchange', () => { mouse.locked = document.pointerLockElement === canvas; if (!mouse.locked) { mouse.btnL = mouse.r = false; mouse.l = !!keys.KeyE; } });
@@ -1444,7 +1447,7 @@ async function fetchTileJSON(t) {
   if (hit) { try { return JSON.parse(hit); } catch (e) { /* refetch */ } }
   const q = overpassQuery(t); let res;
   if (epGood >= 0) { try { res = await fetchOnce(ENDPOINTS[epGood], q, 17000); } catch (e) { const bad = epGood; epGood = -1; res = await Promise.any(ENDPOINTS.filter((u, i) => i !== bad).map(u => fetchOnce(u, q, 13000))); } }
-  else res = await Promise.any(ENDPOINTS.map(u => fetchOnce(u, q, 13000)));
+  else res = await Promise.any(ENDPOINTS.map(u => fetchOnce(u, q, G.net === 'unknown' ? 24000 : 13000)));
   epGood = ENDPOINTS.indexOf(res.url);
   if (res.text.length < 6e6) cachePut(key, res.text);
   return res.j;
@@ -1492,7 +1495,9 @@ async function loadTile(t) {
     await queueBuild(t, data);
   } catch (e) {
     if (t.dead) return;
-    if (G.net === 'unknown') { console.warn('OpenStreetMap unreachable, using generated city:', e && (e.errors ? e.errors.map(String).join(' | ') : e.message)); setNet('offline'); probeAt = performance.now() + 20000; t.state = 'queued'; }
+    // busy servers are common: give the real map a second full try before falling back to the made-up city
+    if (G.net === 'unknown' && ++t.tries < 2) { if (typeof onNetSlow === 'function') onNetSlow(); t.state = 'queued'; }
+    else if (G.net === 'unknown') { t.tries = 0; console.warn('OpenStreetMap unreachable, using generated city:', e && (e.errors ? e.errors.map(String).join(' | ') : e.message)); setNet('offline'); probeAt = performance.now() + 20000; t.state = 'queued'; }
     else if (G.net === 'online' && ++t.tries >= 2) { t.fake = true; t.retryAt = performance.now() + 40000; await queueBuild(t, genTile(t)); }
     else { t.state = G.net === 'offline' ? 'queued' : 'failed'; t.retryAt = performance.now() + 5000; }
   } finally { activeLoads--; pumpTiles(); }
@@ -1540,7 +1545,30 @@ const COL = {
 };
 const tintOf = hex => { const c = C(hex); return [Math.min(1, c[0] * 1.22), Math.min(1, c[1] * 1.22), Math.min(1, c[2] * 1.22)]; };
 
+// OSM colour values are CSS names or hex ("brown", "#a0522d", "light grey"); let the browser parse them
+const _cc = document.createElement('canvas').getContext('2d');
+function osmColour(v) {
+  if (!v) return null; v = String(v).trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (/^[0-9a-f]{6}$/.test(v)) v = '#' + v;
+  _cc.fillStyle = '#010203'; _cc.fillStyle = v; const out = _cc.fillStyle;
+  return out === '#010203' || out[0] !== '#' ? null : parseInt(out.slice(1), 16);
+}
+const MATERIAL = { brick: 'brick', stone: 'stone', sandstone: 'stone', limestone: 'stone', granite: 'stone', marble: 'stone', glass: 'glass', mirror: 'glass',
+  concrete: 'concrete', plaster: 'concrete', stucco: 'concrete', cement_block: 'concrete', metal: 'concrete', steel: 'glass', wood: 'siding', vinyl: 'siding', timber_framing: 'siding', plastic: 'siding' };
 function pickStyle(t, h, area, seed, old, nearMajor, longEdge) {
+  const st = pickStyleGuess(t, h, area, seed, old, nearMajor, longEdge);
+  // whatever mappers actually recorded for this building beats the guess
+  const mat = MATERIAL[(t['building:material'] || t['building:facade:material'] || '').toLowerCase()];
+  if (mat && mat !== st.wall) { st.wall = mat; st.hex = mat === 'stone' ? pick(PAL.brownstone, (seed >>> 20) % 1000 / 1000) : pick(PAL[mat], (seed >>> 10) % 1000 / 1000); if (mat === 'glass' && st.ground === 'A') st.ground = 'B'; if (mat !== 'siding' && st.roof === 'pitch' && !t['roof:shape']) st.roof = 'flat'; }
+  const wc = osmColour(t['building:colour'] || t['building:facade:colour']); if (wc !== null) st.hex = wc;
+  st.tint = tintOf(st.hex);
+  const rs = (t['roof:shape'] || '').toLowerCase();
+  if (/^(gabled|hipped|pyramidal|gambrel|mansard|half-hipped|side_hipped|saltbox)$/.test(rs) && area < 1500) st.roof = 'pitch';
+  else if (rs === 'flat') st.roof = 'flat';
+  const rc = osmColour(t['roof:colour']); if (rc !== null) st.roofCol = C(rc);
+  return st;
+}
+function pickStyleGuess(t, h, area, seed, old, nearMajor, longEdge) {
   const b = t.building || 'yes', r1 = (seed % 1000) / 1000, r2 = ((seed >>> 10) % 1000) / 1000, r3 = ((seed >>> 20) % 1000) / 1000;
   const lv = Math.max(1, Math.round(h / FLOOR_H));
   let wall, hex, ground = '', cornice = false, roof = 'flat';
@@ -1849,10 +1877,29 @@ async function buildTile(t, data) {
   const inWater = (x, z) => { for (const r of waters) if (pointInRing(r, x, z)) return true; return false; };
 
   /* ── streets ── */
+  // is (x, z) on the driving part of any road?
+  const _rp = { x: 0, z: 0 };
+  const onRoad = (x, z, pad) => {
+    for (let cx = Math.floor((x - 20) / SEG); cx <= Math.floor((x + 20) / SEG); cx++) for (let cz = Math.floor((z - 20) / SEG); cz <= Math.floor((z + 20) / SEG); cz++) {
+      const a = W.segGrid.get(cellKey(cx, cz)); if (!a) continue;
+      for (let i = 0; i < a.length; i += 2) { const w = a[i]; if (w.drive && distToSeg(x, z, w.pts[a[i + 1]], w.pts[a[i + 1] + 1], _rp) < w.width / 2 + pad) return true; }
+    }
+    return false;
+  };
   const treeCells = new Set(); for (const p of data.trees) treeCells.add(Math.round(p[0] / 6) + '_' + Math.round(p[1] / 6));
   const treeNear = (x, z) => { const cx = Math.round(x / 6), cz = Math.round(z / 6); for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) if (treeCells.has((cx + i) + '_' + (cz + j))) return true; return false; };
   const addTree = (x, z, s, pit) => { trees.push([x, 0, z, R() * TAU, s, s * (0.9 + R() * 0.3)]); treeCells.add(Math.round(x / 6) + '_' + Math.round(z / 6)); if (pit) strip(paved, x, z, 1, 0, 0, 0.75, 0.75, 0.075, COL.pit); };
-  for (const p of data.trees) if (inT(p[0], p[1]) && !bldgAt(p[0], p[1])) { trees.push([p[0], 0, p[1], R() * TAU, 0.8 + R() * 0.5, 0.85 + R() * 0.5]); const nr = nearestRoad(p[0], p[1], 14, w => w.drive); if (nr) strip(paved, p[0], p[1], 1, 0, 0, 0.75, 0.75, 0.075, COL.pit); }
+  for (const p of data.trees) {
+    let x = p[0], z = p[1]; if (!inT(x, z) || bldgAt(x, z)) continue;
+    const nr = nearestRoad(x, z, 14, w => w.drive);
+    if (nr && nr.d < nr.way.width / 2 + 0.9) {
+      const off = nr.way.width / 2 + 1.25, ux = nr.d > 0.05 ? (x - nr.x) / nr.d : 0, uz = nr.d > 0.05 ? (z - nr.z) / nr.d : 0;
+      if (!ux && !uz) continue; x = nr.x + ux * off; z = nr.z + uz * off;
+      if (bldgAt(x, z) || onRoad(x, z, 0.6)) continue;
+    }
+    trees.push([x, 0, z, R() * TAU, 0.8 + R() * 0.5, 0.85 + R() * 0.5]);
+    if (nr) strip(paved, x, z, 1, 0, 0, 0.75, 0.75, 0.075, COL.pit);
+  }
 
   for (const w of t.roads) {
     await breathe();
@@ -1899,7 +1946,7 @@ async function buildTile(t, data) {
       // street trees in their pits
       if (!data.osmTrees) for (let s = 8 + (w.seed % 9), k = 0; s < w.len - 5; s += 12.5 + ((w.seed >>> (k % 20)) & 3), k++) {
         if (inZone(s, 1.5)) continue; polyAt(pts, w.cum, s, q);
-        for (const side of [-1, 1]) { if ((hash2(w.seed + side, k) & 7) < 3) continue; const p = rxz(side, hw + 1.25); if (!inT(p[0], p[1]) || treeNear(p[0], p[1]) || bldgAt(p[0], p[1])) continue; addTree(p[0], p[1], 0.75 + R() * 0.45, true); }
+        for (const side of [-1, 1]) { if ((hash2(w.seed + side, k) & 7) < 3) continue; const p = rxz(side, hw + 1.25); if (!inT(p[0], p[1]) || treeNear(p[0], p[1]) || bldgAt(p[0], p[1]) || onRoad(p[0], p[1], 0.7)) continue; addTree(p[0], p[1], 0.75 + R() * 0.45, true); }
       }
       for (let s = 26 + (w.seed % 41); s < w.len - 8; s += 92) { if (inZone(s, 2)) continue; polyAt(pts, w.cum, s, q); const side = (w.seed >>> 3) & 1 ? 1 : -1, p = rxz(side, hw + 0.55); if (inT(p[0], p[1])) hydrants.push([p[0], 0, p[1], R() * TAU, 1]); }
     }
@@ -1986,8 +2033,9 @@ async function buildTile(t, data) {
   for (const w of t.rails) {
     await breathe();
     const pts = w.pts, y = railY(w), n = pts.length;
-    const mode = [], stn = [];
+    const mode = [], stn = [], runLen = [];
     for (let i = 0; i < n - 1; i++) { const ym = (y[i] + y[i + 1]) / 2; mode.push(ym > 2.2 ? 2 : ym < -1.6 ? 0 : 1); stn.push(w.kind === 'subway' && stationNear((pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2)); }
+    for (let i = 0; i < n - 1;) { let k = i, L = 0; while (k < n - 1 && mode[k] === mode[i]) { L += w.cum[k + 1] - w.cum[k]; k++; } const cont = (i === 0 && y[0] > 2.2) || (k === n - 1 && y[n - 1] > 2.2); for (let m2 = i; m2 < k; m2++) runLen[m2] = cont ? 1e9 : L; i = k; }   // a run that carries on into the next way is part of a longer el
     const railCol = COL.rail;
     ribbon(paved, pts, -0.79, -0.69, 0.2, railCol, y, UP, i => mode[i] > 0); ribbon(paved, pts, 0.69, 0.79, 0.2, railCol, y, UP, i => mode[i] > 0);
     ribbon(tun, pts, -0.79, -0.69, 0.2, shade(railCol, 0.8), y, UP, i => mode[i] === 0); ribbon(tun, pts, 0.69, 0.79, 0.2, shade(railCol, 0.8), y, UP, i => mode[i] === 0);
@@ -2004,11 +2052,20 @@ async function buildTile(t, data) {
       for (let s = Math.ceil(w.cum[i] / 1.4) * 1.4; s < w.cum[i + 1]; s += 1.4) { const f = (s - w.cum[i]) / sl; strip(tg, a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, dx, dz, 0, 0.13, 1.25, lerp(y0, y1, f) + 0.14, tc); }
       if (m === 2) {
         for (const [P, sg] of [[A, -1], [B, 1]]) GS.trim2.quad([P[i][0] - ox, y0 - 0.75, P[i][1] - oz], [P[i + 1][0] - ox, y1 - 0.75, P[i + 1][1] - oz], [P[i + 1][0] - ox, y1 + 0.3, P[i + 1][1] - oz], [P[i][0] - ox, y0 + 0.3, P[i][1] - oz], COL.steel, null, [-dz * sg, 0, dx * sg]);
-        for (let s = Math.ceil(w.cum[i] / 15) * 15; s < w.cum[i + 1]; s += 15) {
-          const f = (s - w.cum[i]) / sl, px = a[0] + (b[0] - a[0]) * f - ox, pz = a[1] + (b[1] - a[1]) * f - oz, yy = lerp(y0, y1, f) - 0.75, ry = Math.atan2(dx, dz);
-          if (yy < 1.5) continue;
-          for (const sg of [-1, 1]) GS.trim.box(px - dz * sg * 1.55, 0, yy - 0.5, pz + dx * sg * 1.55, 0.42, 0.42, COL.steel, { ry });
-          GS.trim.box(px, yy - 0.55, yy, pz, 3.9, 0.5, COL.steelD, { ry });
+        // a real el has one row of columns along each outer edge of the whole structure, not a pair under every track;
+        // a short rail bridge over a street has none at all
+        if (runLen[i] >= 80) {
+          const nb = railBeside(w, mx, mz, dx, dz, (y0 + y1) / 2), outerL = !nb[0] || nb[0] > 7, outerR = !nb[1] || nb[1] > 7;
+          for (let s = Math.ceil(w.cum[i] / 22) * 22; s < w.cum[i + 1]; s += 22) {
+            const f = (s - w.cum[i]) / sl, gx = a[0] + (b[0] - a[0]) * f, gz = a[1] + (b[1] - a[1]) * f, px = gx - ox, pz = gz - oz, yy = lerp(y0, y1, f) - 0.75, ry = Math.atan2(dx, dz);
+            if (yy < 1.5) continue;
+            for (const [sg, outer] of [[-1, outerL], [1, outerR]]) {
+              if (!outer) continue; const cx = gx - dz * sg * 1.6, cz = gz + dx * sg * 1.6;
+              if (bldgAt(cx, cz) || inWater(cx, cz)) continue;
+              GS.trim.box(cx - ox, 0, yy - 0.5, cz - oz, 0.5, 0.5, COL.steel, { ry });
+            }
+            GS.trim.box(px, yy - 0.55, yy, pz, 3.9, 0.5, COL.steelD, { ry });
+          }
         }
       } else if (m === 0) {
         // a track running alongside shares the bore: widen to the midpoint and drop the wall between
@@ -2081,6 +2138,7 @@ async function buildTile(t, data) {
     for (let i = 0; i < list.length; i++) { const e = list[i]; _p.set(e[0] - ox, e[1], e[2] - oz); _q.setFromAxisAngle(_Y, e[3]); _s.set(e[4], e[5] || e[4], e[4]); _M.compose(_p, _q, _s); m.setMatrixAt(i, _M); if (tint) { _col.setHex(pick(PAL.leaf, (hash2(i, t.tx * 31 + t.tz) % 1000) / 1000)); m.setColorAt(i, _col); } }
     m.castShadow = cast; m.matrixAutoUpdate = false; m.computeBoundingSphere(); group.add(m);
   };
+  { let k = 0; for (const tr of trees) if (!onRoad(tr[0], tr[2], 0.4)) trees[k++] = tr; trees.length = k; }
   inst(GEO.trunk, MAT.prop, trees, true); inst(GEO.leaves, MAT.leaf, trees, true, true);
   inst(GEO.lamp, MAT.prop, lamps, true); inst(GEO.signal, MAT.prop, signals, true); inst(GEO.hydrant, MAT.prop, hydrants, false);
   inst(GEO.bin, MAT.prop, bins, false); inst(GEO.busstop, MAT.prop, busPoles, false); inst(GEO.bench, MAT.prop, benches, false); inst(GEO.entrance, MAT.prop, entrances, true);
@@ -2896,7 +2954,8 @@ const el = { hud: $('hud'), cross: $('cross'), mode: $('mode'), street: $('stree
 const set = (node, txt) => { if (node._t !== txt) { node._t = txt; node.textContent = txt; } };
 let toastT = 0;
 function toast(msg, secs) { el.toast.textContent = msg; el.toast.classList.add('on'); toastT = secs || 4; }
-function onNetChange(m) { el.src.textContent = m === 'offline' ? 'Offline: generated streets (OpenStreetMap unreachable)' : 'Map data © OpenStreetMap contributors'; if (m === 'offline') toast('Couldn’t reach OpenStreetMap — showing a generated Brooklyn instead. Reload to try the real map again.', 8); }
+function onNetSlow() { if (player.frozen) el.status.textContent = 'Map servers are busy — still trying to get the real streets…'; }
+function onNetChange(m) { el.src.textContent = m === 'offline' ? 'Offline: generated streets (OpenStreetMap unreachable)' : 'Map data © OpenStreetMap contributors'; if (m === 'offline') toast('The map servers aren’t answering, so this is a made-up Brooklyn for now. The real streets will swap in by themselves when the servers come back.', 10); }
 function streetAt(x, z) {
   const names = new Map(), r = 34;
   for (let cx = Math.floor((x - r) / SEG); cx <= Math.floor((x + r) / SEG); cx++) for (let cz = Math.floor((z - r) / SEG); cz <= Math.floor((z + r) / SEG); cz++) {
@@ -2976,7 +3035,7 @@ function updateHUD(dt) {
   }
   // map loading status
   const busy = tilesBusy(); let fake = 0; for (const t of W.tiles.values()) if (t.fake) fake++;
-  set(el.net, G.net === 'offline' ? 'Offline map' : busy ? 'Loading streets… ' + busy : fake ? 'Map server busy — some blocks are placeholders' : '');
+  set(el.net, G.net === 'offline' ? 'Made-up streets: map servers busy' : busy ? 'Loading streets… ' + busy : fake ? 'Map server busy — some blocks are placeholders' : '');
   el.hint.style.display = G.playing && !mouse.locked && !G.menu ? 'block' : 'none';
   hashClock -= 0.16; if (hashClock <= 0 && G.playing && !P.frozen) { hashClock = 2.5; try { history.replaceState(null, '', '#' + z2lat(z).toFixed(5) + ',' + x2lon(x).toFixed(5)); } catch (e) { /* file:// */ } }
 }
